@@ -1,0 +1,420 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chirp finder</title>
+<meta name="claude:search" content="A live audio tool for hunting a squeak, chirp or rattle. It band-pass filters the microphone with adjustable sliders, shows a scrolling spectrogram, and tracks a noise floor so a meter and a pitch-following beep show how far the target sound rises above steady background noise. Also called a noise finder or squeak tracer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: one-column instrument panel, meter first, spectrogram second, controls last. */
+:root{
+  --bg:#eef1ef; --panel:#ffffff; --ink:#14201c; --mute:#5a6a63; --line:#d3dbd7;
+  --accent:#0b7a68; --hot:#d4460b; --trace:#0b7a68;
+  --display:"IBM Plex Sans",system-ui,sans-serif; --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+  color-scheme:light;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --bg:#0f1513; --panel:#182019; --ink:#e4ece8; --mute:#8fa198; --line:#2b3831;
+  --accent:#4fd1b8; --hot:#ff8a4c; --trace:#4fd1b8; color-scheme:dark;}}
+:root[data-theme="dark"]{
+  --bg:#0f1513; --panel:#182019; --ink:#e4ece8; --mute:#8fa198; --line:#2b3831;
+  --accent:#4fd1b8; --hot:#ff8a4c; --trace:#4fd1b8; color-scheme:dark;}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:15px/1.45 var(--display);padding:14px 16px 40px;max-width:760px;margin-inline:auto}
+button,select,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.top{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+h1{font-size:20px;margin:0;font-weight:600;text-wrap:balance}
+.pill{font:500 12px var(--mono);padding:4px 10px;border-radius:99px;border:1px solid var(--line);color:var(--mute);white-space:nowrap}
+.pill.on{color:var(--accent);border-color:var(--accent)}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.btn{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:11px 16px;font-weight:500;cursor:pointer;min-height:44px}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+.btn:disabled{opacity:.45;cursor:default}
+.msg{margin:10px 0 0;padding:10px 12px;border-radius:10px;border:1px solid var(--hot);font-size:14px}
+.msg[hidden]{display:none}
+.devrow{margin-top:8px;display:flex;gap:8px;align-items:center}
+.devrow select{flex:1;min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px}
+</style>
+<header class="top">
+  <h1>Chirp finder</h1>
+  <span id="status" class="pill">idle</span>
+</header>
+<div class="row">
+  <button id="start" class="btn primary">Start microphone</button>
+  <button id="stop" class="btn" disabled>Stop</button>
+  <label class="btn" for="clip">Load a clip</label>
+  <input id="clip" type="file" accept="audio/*" hidden>
+</div>
+<div id="devrow" class="devrow" hidden>
+  <label for="dev">Input</label>
+  <select id="dev"></select>
+</div>
+<p id="msg" class="msg" hidden></p>
+
+<style>
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:14px}
+.panel h2{font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--mute);margin:0 0 10px;font-weight:600}
+.big{display:flex;align-items:baseline;justify-content:space-between;gap:10px}
+.big .num{font:500 40px/1 var(--mono);font-variant-numeric:tabular-nums}
+.big .num.hit{color:var(--hot)}
+.big .sub{font:400 12px var(--mono);color:var(--mute);text-align:right}
+.bar{position:relative;height:22px;border-radius:6px;background:color-mix(in srgb,var(--line) 55%,transparent);margin:12px 0 4px;overflow:hidden}
+.bar .fill{position:absolute;inset:0 auto 0 0;width:0;background:var(--accent)}
+.bar .fill.hit{background:var(--hot)}
+.bar .mk{position:absolute;top:0;bottom:0;width:2px;background:var(--ink)}
+.bar .mk.thr{background:var(--hot)}
+.legend{display:flex;gap:14px;font:400 11px var(--mono);color:var(--mute)}
+.legend i{display:inline-block;width:8px;height:8px;margin-right:5px;border-radius:2px;background:var(--ink)}
+.legend i.t{background:var(--hot)}
+canvas{display:block;width:100%}
+#trace{height:84px;margin-top:10px;border-radius:8px;background:color-mix(in srgb,var(--line) 35%,transparent)}
+</style>
+<section class="panel" aria-label="Chirp level">
+  <h2>Level over noise floor</h2>
+  <div class="big">
+    <div id="exc" class="num">+0.0</div>
+    <div class="sub"><span id="lvl">-- dB</span> in band<br>floor <span id="flr">-- dB</span> &middot; peak <span id="pk">+0.0</span></div>
+  </div>
+  <div class="bar" id="bar"><div class="fill" id="fill"></div><div class="mk" id="mkFloor"></div><div class="mk thr" id="mkThr"></div></div>
+  <div class="legend"><span><i></i>noise floor</span><span><i class="t"></i>beep threshold</span></div>
+  <canvas id="trace" aria-label="Last ten seconds of level over floor"></canvas>
+</section>
+
+<style>
+.spec{position:relative;border-radius:8px;overflow:hidden;background:#05100d}
+#spec{height:200px}
+.dim{position:absolute;left:0;right:0;background:rgba(0,0,0,.55);pointer-events:none}
+.edge{position:absolute;left:0;right:0;height:0;border-top:1px dashed #ffd27a;pointer-events:none}
+.tick{position:absolute;left:4px;font:400 10px var(--mono);color:#b8c9c1;transform:translateY(-50%);pointer-events:none}
+.cap{font:400 12px var(--mono);color:var(--mute);margin-top:6px}
+</style>
+<section class="panel" aria-label="Spectrogram">
+  <h2>Spectrogram, before filtering</h2>
+  <div class="spec">
+    <canvas id="spec"></canvas>
+    <div class="dim" id="dimTop"></div><div class="dim" id="dimBot"></div>
+    <div class="edge" id="edgeHi"></div><div class="edge" id="edgeLo"></div>
+    <div id="ticks"></div>
+  </div>
+  <div class="cap">Time runs right to left &middot; bright = loud &middot; dashed lines are your filter edges</div>
+</section>
+
+<style>
+.ctl{display:grid;grid-template-columns:1fr auto;gap:2px 10px;margin-bottom:14px}
+.ctl label{font-weight:500}
+.ctl output{font:500 13px var(--mono);color:var(--accent);font-variant-numeric:tabular-nums}
+.ctl input[type=range]{grid-column:1/-1;width:100%;height:32px;accent-color:var(--accent);margin:0}
+.ctl .hint{grid-column:1/-1;font-size:12px;color:var(--mute);margin-top:-2px}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
+.chip{border:1px solid var(--line);background:transparent;border-radius:99px;padding:7px 12px;font:500 13px var(--mono);cursor:pointer;min-height:36px}
+.chip:hover{border-color:var(--accent)}
+.sw{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 0;border-top:1px solid var(--line)}
+.sw input{width:22px;height:22px;accent-color:var(--accent)}
+.sw span small{display:block;color:var(--mute);font-size:12px}
+.seg{display:flex;gap:6px}
+.seg button{flex:1}
+.seg button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--bg)}
+</style>
+<section class="panel" aria-label="Filter settings">
+  <h2>Filter</h2>
+  <div class="chips" id="chips"></div>
+  <div class="ctl"><label for="hp">High-pass (cut below)</label><output id="hpO"></output>
+    <input id="hp" type="range" min="0" max="1000"><div class="hint">Raise this until wind and engine rumble disappear from the meter.</div></div>
+  <div class="ctl"><label for="lp">Low-pass (cut above)</label><output id="lpO"></output>
+    <input id="lp" type="range" min="0" max="1000"><div class="hint">Lower this to drop hiss and high ringing above your target.</div></div>
+  <div class="ctl"><label>Edge steepness</label><output id="ordO"></output>
+    <div class="seg" style="grid-column:1/-1"><button class="btn" id="ord2" aria-pressed="false">Gentle</button><button class="btn" id="ord4" aria-pressed="true">Steep</button></div></div>
+  <div class="ctl"><label for="gain">Input gain</label><output id="gainO"></output>
+    <input id="gain" type="range" min="-12" max="42" step="1"></div>
+</section>
+
+<section class="panel" aria-label="Detection settings">
+  <h2>Detection</h2>
+  <div class="ctl"><label for="thr">Beep threshold</label><output id="thrO"></output>
+    <input id="thr" type="range" min="2" max="30" step="0.5"><div class="hint">How many dB above the noise floor before it counts as the sound.</div></div>
+  <div class="ctl"><label for="mem">Noise floor memory</label><output id="memO"></output>
+    <input id="mem" type="range" min="1" max="30" step="1"><div class="hint">Short follows changing noise. Long ignores a chirp that repeats often.</div></div>
+  <div class="row" style="margin-bottom:6px"><button class="btn" id="resetFloor">Reset floor to now</button><button class="btn" id="resetPeak">Clear peak</button></div>
+  <div class="sw"><span>Beep when over threshold<small>Pitch rises with level, so you can find the loudest spot by ear.</small></span><input id="beep" type="checkbox"></div>
+  <div class="ctl" style="margin-top:8px"><label for="vol">Beep volume</label><output id="volO"></output>
+    <input id="vol" type="range" min="0" max="100" step="1"></div>
+  <div class="sw"><span>Hear the filtered mic<small>Use headphones. On a speaker this will squeal.</small></span><input id="mon" type="checkbox"></div>
+</section>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const KEY = "chirp-finder-v1";
+  const D = {hp:1800, lp:9000, ord:4, gain:12, thr:8, mem:8, beep:true, vol:60, mon:false};
+  let S = {...D};
+  try { Object.assign(S, JSON.parse(localStorage.getItem(KEY) || "{}")); } catch (e) {}
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(S)); } catch (e) {} };
+
+  const FMIN = 50, FMAX = 20000;
+  const posToF = p => FMIN * Math.pow(FMAX / FMIN, p / 1000);
+  const fToPos = f => 1000 * Math.log(f / FMIN) / Math.log(FMAX / FMIN);
+  const fmtF = f => f >= 1000 ? (f / 1000).toFixed(f >= 10000 ? 0 : 1) + " kHz" : Math.round(f) + " Hz";
+
+  const PRESETS = [["Squeak", 2000, 6000], ["Chirp", 3000, 9000], ["Rattle", 400, 2500], ["Tick", 1000, 12000], ["Wide", 300, 16000]];
+  $("chips").innerHTML = PRESETS.map((p, i) => `<button class="chip" data-i="${i}">${p[0]} ${fmtF(p[1]).replace(" kHz","k").replace(" Hz","")}–${fmtF(p[2]).replace(" kHz","k").replace(" Hz","")}</button>`).join("");
+  $("chips").addEventListener("click", e => {
+    const b = e.target.closest(".chip"); if (!b) return;
+    const p = PRESETS[+b.dataset.i]; S.hp = p[1]; S.lp = p[2]; syncUI(); applyAudio(); save();
+  });
+
+  // ---------- audio ----------
+  let ctx = null, g = null, stream = null, clipSrc = null, running = false, wake = null;
+  const A = {};  // nodes
+
+  function build() {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({latencyHint: "interactive"});
+    A.inGain = ctx.createGain();
+    A.hpA = ctx.createBiquadFilter(); A.hpB = ctx.createBiquadFilter();
+    A.lpA = ctx.createBiquadFilter(); A.lpB = ctx.createBiquadFilter();
+    A.hpA.type = A.hpB.type = "highpass"; A.lpA.type = A.lpB.type = "lowpass";
+    A.anIn = ctx.createAnalyser(); A.anIn.fftSize = 4096; A.anIn.smoothingTimeConstant = 0.25; A.anIn.minDecibels = -100; A.anIn.maxDecibels = -20;
+    A.anOut = ctx.createAnalyser(); A.anOut.fftSize = 2048; A.anOut.smoothingTimeConstant = 0;
+    A.mon = ctx.createGain(); A.mon.gain.value = 0;
+    A.osc = ctx.createOscillator(); A.osc.type = "sine"; A.osc.frequency.value = 800;
+    A.beepG = ctx.createGain(); A.beepG.gain.value = 0;
+    A.inGain.connect(A.anIn);
+    A.inGain.connect(A.hpA); A.hpA.connect(A.hpB); A.hpB.connect(A.lpA); A.lpA.connect(A.lpB);
+    A.lpB.connect(A.anOut); A.lpB.connect(A.mon); A.mon.connect(ctx.destination);
+    A.osc.connect(A.beepG); A.beepG.connect(ctx.destination); A.osc.start();
+    applyAudio();
+  }
+
+  function applyAudio() {
+    if (!ctx) return;
+    const t = ctx.currentTime, nyq = ctx.sampleRate / 2;
+    const hp = Math.min(S.hp, nyq * 0.9), lp = Math.min(S.lp, nyq * 0.98);
+    const set = (n, f, q) => { n.frequency.setTargetAtTime(f, t, 0.02); n.Q.setTargetAtTime(q, t, 0.02); };
+    if (S.ord === 4) { set(A.hpA, hp, 0.5412); set(A.hpB, hp, 1.3066); set(A.lpA, lp, 0.5412); set(A.lpB, lp, 1.3066); }
+    else { set(A.hpA, hp, 0.7071); set(A.hpB, 10, 0.7071); set(A.lpA, lp, 0.7071); set(A.lpB, nyq * 0.99, 0.7071); }
+    A.inGain.gain.setTargetAtTime(Math.pow(10, S.gain / 20), t, 0.02);
+    A.mon.gain.setTargetAtTime(S.mon ? 1 : 0, t, 0.03);
+  }
+
+  function setStatus(txt, on) { $("status").textContent = txt; $("status").classList.toggle("on", !!on); }
+  function showMsg(txt) { $("msg").textContent = txt || ""; $("msg").hidden = !txt; }
+
+  async function teardownSource() {
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    if (clipSrc) { try { clipSrc.stop(); } catch (e) {} clipSrc.disconnect(); clipSrc = null; }
+    if (A.micSrc) { A.micSrc.disconnect(); A.micSrc = null; }
+  }
+
+  async function startMic(deviceId) {
+    showMsg("");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      showMsg("This browser or viewer does not allow microphone access. Load a recorded clip to tune the filters, or open this page directly in a browser that allows the microphone over https.");
+      return;
+    }
+    try {
+      await teardownSource();
+      if (!ctx) build();
+      await ctx.resume();
+      const audio = {echoCancellation: false, noiseSuppression: false, autoGainControl: false, channelCount: 1};
+      if (deviceId) audio.deviceId = {exact: deviceId};
+      stream = await navigator.mediaDevices.getUserMedia({audio});
+      A.micSrc = ctx.createMediaStreamSource(stream);
+      A.micSrc.connect(A.inGain);
+      listDevices(stream.getAudioTracks()[0].getSettings().deviceId);
+      begin("mic live");
+    } catch (err) {
+      showMsg("Microphone unavailable (" + (err && err.name ? err.name : "error") + "). Allow microphone access for this page, or load a recorded clip to tune the filters.");
+      setStatus("idle", false);
+    }
+  }
+
+  async function startClip(file) {
+    showMsg("");
+    try {
+      await teardownSource();
+      if (!ctx) build();
+      await ctx.resume();
+      const buf = await ctx.decodeAudioData(await file.arrayBuffer());
+      clipSrc = ctx.createBufferSource(); clipSrc.buffer = buf; clipSrc.loop = true;
+      clipSrc.connect(A.inGain); clipSrc.start();
+      $("devrow").hidden = true;
+      begin("clip looping");
+    } catch (err) {
+      showMsg("That file could not be decoded as audio. Try an MP3, M4A or WAV recording.");
+    }
+  }
+
+  async function listDevices(current) {
+    try {
+      const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === "audioinput");
+      $("dev").innerHTML = devs.map((d, i) => `<option value="${d.deviceId}">${(d.label || "Input " + (i + 1)).replace(/</g, "&lt;")}</option>`).join("");
+      if (current) $("dev").value = current;
+      $("devrow").hidden = devs.length < 2;
+    } catch (e) { $("devrow").hidden = true; }
+  }
+
+  async function begin(label) {
+    running = true; resetFloor(true); peak = 0;
+    $("stop").disabled = false; setStatus(label, true);
+    try { if (navigator.wakeLock) wake = await navigator.wakeLock.request("screen"); } catch (e) {}
+  }
+
+  async function stopAll() {
+    running = false; await teardownSource();
+    if (wake) { try { wake.release(); } catch (e) {} wake = null; }
+    A.beepG && A.beepG.gain.setTargetAtTime(0, ctx.currentTime, 0.02);
+    $("stop").disabled = true; $("devrow").hidden = true; setStatus("idle", false);
+  }
+
+  $("start").addEventListener("click", () => startMic());
+  $("stop").addEventListener("click", stopAll);
+  $("clip").addEventListener("change", e => { const f = e.target.files[0]; if (f) startClip(f); e.target.value = ""; });
+  $("dev").addEventListener("change", e => startMic(e.target.value));
+
+  // ---------- controls ----------
+  const bind = (id, key, conv, out) => {
+    const el = $(id);
+    el.addEventListener("input", () => { S[key] = conv(+el.value); if (key === "hp" && S.lp < S.hp * 1.15) S.lp = Math.min(FMAX, S.hp * 1.15); if (key === "lp" && S.hp > S.lp / 1.15) S.hp = Math.max(FMIN, S.lp / 1.15); syncUI(); applyAudio(); save(); });
+  };
+  bind("hp", "hp", posToF); bind("lp", "lp", posToF);
+  bind("gain", "gain", v => v); bind("thr", "thr", v => v); bind("mem", "mem", v => v); bind("vol", "vol", v => v);
+  $("beep").addEventListener("change", e => { S.beep = e.target.checked; save(); });
+  $("mon").addEventListener("change", e => { S.mon = e.target.checked; applyAudio(); save(); });
+  $("ord2").addEventListener("click", () => { S.ord = 2; syncUI(); applyAudio(); save(); });
+  $("ord4").addEventListener("click", () => { S.ord = 4; syncUI(); applyAudio(); save(); });
+  $("resetFloor").addEventListener("click", () => resetFloor(false));
+  $("resetPeak").addEventListener("click", () => { peak = 0; });
+
+  function syncUI() {
+    $("hp").value = fToPos(S.hp); $("lp").value = fToPos(S.lp);
+    $("hpO").textContent = fmtF(S.hp); $("lpO").textContent = fmtF(S.lp);
+    $("gain").value = S.gain; $("gainO").textContent = (S.gain >= 0 ? "+" : "") + S.gain + " dB";
+    $("thr").value = S.thr; $("thrO").textContent = "+" + S.thr.toFixed(1) + " dB";
+    $("mem").value = S.mem; $("memO").textContent = S.mem + " s";
+    $("vol").value = S.vol; $("volO").textContent = S.vol + "%";
+    $("beep").checked = S.beep; $("mon").checked = S.mon;
+    $("ord2").setAttribute("aria-pressed", S.ord === 2); $("ord4").setAttribute("aria-pressed", S.ord === 4);
+    $("ordO").textContent = S.ord === 4 ? "24 dB/oct" : "12 dB/oct";
+    placeBand(); placeMarks();
+  }
+
+  // ---------- spectrogram geometry ----------
+  const SMIN = 200, SMAX = 16000;
+  const yFrac = f => 1 - (Math.log(Math.max(f, SMIN) / SMIN) / Math.log(SMAX / SMIN));
+  function placeBand() {
+    const top = Math.min(1, Math.max(0, yFrac(S.lp))) * 100, bot = Math.min(1, Math.max(0, yFrac(S.hp))) * 100;
+    $("dimTop").style.cssText = `top:0;height:${top}%`;
+    $("dimBot").style.cssText = `top:${bot}%;bottom:0`;
+    $("edgeHi").style.top = top + "%"; $("edgeLo").style.top = bot + "%";
+  }
+  $("ticks").innerHTML = [250, 500, 1000, 2000, 4000, 8000, 16000].map(f => `<span class="tick" style="top:${yFrac(f) * 100}%">${f >= 1000 ? f / 1000 + "k" : f}</span>`).join("");
+
+  // ---------- meter state ----------
+  const DBMIN = -90, DBMAX = 0;
+  let floor = -90, peak = 0, lastT = 0, hist = new Array(600).fill(0), hold = 0;
+  const pct = db => Math.max(0, Math.min(100, (db - DBMIN) / (DBMAX - DBMIN) * 100));
+  let lastLvl = -90;
+  function resetFloor(hard) { floor = hard ? -60 : lastLvl; }
+  function placeMarks() { $("mkFloor").style.left = pct(floor) + "%"; $("mkThr").style.left = pct(floor + S.thr) + "%"; }
+
+  // ---------- canvases ----------
+  const spec = $("spec"), sctx = spec.getContext("2d"), tr = $("trace"), tctx = tr.getContext("2d");
+  function fit() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    spec.width = Math.round(spec.clientWidth * dpr); spec.height = Math.round(spec.clientHeight * dpr);
+    tr.width = Math.round(tr.clientWidth * dpr); tr.height = Math.round(tr.clientHeight * dpr);
+    sctx.fillStyle = "#05100d"; sctx.fillRect(0, 0, spec.width, spec.height);
+  }
+  new ResizeObserver(fit).observe(spec); new ResizeObserver(fit).observe(tr);
+
+  // colour ramp for the spectrogram
+  const LUT = new Uint8ClampedArray(256 * 3);
+  for (let i = 0; i < 256; i++) {
+    const v = i / 255, stops = [[0, [5, 16, 13]], [.35, [11, 92, 80]], [.65, [79, 209, 184]], [.85, [255, 210, 122]], [1, [255, 255, 240]]];
+    let k = 1; while (k < stops.length - 1 && v > stops[k][0]) k++;
+    const a = stops[k - 1], b = stops[k], f = (v - a[0]) / (b[0] - a[0]);
+    for (let c = 0; c < 3; c++) LUT[i * 3 + c] = a[1][c] + (b[1][c] - a[1][c]) * Math.min(1, Math.max(0, f));
+  }
+  let fbuf = null, tbuf = null, colAcc = 0, colImg = null, colH = 0, binMap = null, mapKey = "";
+
+  function drawSpec(dt) {
+    colAcc += dt; if (colAcc < 0.02) return; colAcc = 0;
+    const H = spec.height, W = spec.width;
+    if (!fbuf || fbuf.length !== A.anIn.frequencyBinCount) fbuf = new Uint8Array(A.anIn.frequencyBinCount);
+    A.anIn.getByteFrequencyData(fbuf);
+    const key = H + ":" + ctx.sampleRate;
+    if (key !== mapKey) {
+      mapKey = key; binMap = new Uint16Array(H); const hz = ctx.sampleRate / 2 / fbuf.length;
+      for (let y = 0; y < H; y++) { const f = SMIN * Math.pow(SMAX / SMIN, 1 - y / (H - 1)); binMap[y] = Math.min(fbuf.length - 1, Math.round(f / hz)); }
+      colImg = sctx.createImageData(1, H); colH = H;
+    }
+    const step = Math.max(1, Math.round(W / 700));
+    sctx.drawImage(spec, -step, 0);
+    const d = colImg.data;
+    for (let y = 0; y < H; y++) { const v = fbuf[binMap[y]] * 3, o = y * 4; d[o] = LUT[v]; d[o + 1] = LUT[v + 1]; d[o + 2] = LUT[v + 2]; d[o + 3] = 255; }
+    for (let s = 0; s < step; s++) sctx.putImageData(colImg, W - step + s, 0);
+  }
+
+  function drawTrace() {
+    const W = tr.width, H = tr.height, css = getComputedStyle(document.documentElement);
+    const col = css.getPropertyValue("--trace").trim(), hot = css.getPropertyValue("--hot").trim(), mute = css.getPropertyValue("--mute").trim();
+    tctx.clearRect(0, 0, W, H);
+    const RANGE = 30, y = v => H - Math.min(1, Math.max(0, v / RANGE)) * (H - 4) - 2;
+    tctx.strokeStyle = hot; tctx.globalAlpha = .6; tctx.setLineDash([6, 5]); tctx.lineWidth = 1.5;
+    tctx.beginPath(); tctx.moveTo(0, y(S.thr)); tctx.lineTo(W, y(S.thr)); tctx.stroke();
+    tctx.setLineDash([]); tctx.globalAlpha = 1;
+    tctx.beginPath();
+    hist.forEach((v, i) => { const x = i / (hist.length - 1) * W; i ? tctx.lineTo(x, y(v)) : tctx.moveTo(x, y(v)); });
+    tctx.strokeStyle = col; tctx.lineWidth = 2; tctx.stroke();
+    tctx.lineTo(W, H); tctx.lineTo(0, H); tctx.closePath(); tctx.globalAlpha = .15; tctx.fillStyle = col; tctx.fill(); tctx.globalAlpha = 1;
+    tctx.fillStyle = mute; tctx.font = `${11 * (W / tr.clientWidth || 1)}px IBM Plex Mono, monospace`;
+    tctx.fillText("+" + RANGE + " dB", 6, 14);
+  }
+
+  // ---------- main loop ----------
+  function frame(t) {
+    requestAnimationFrame(frame);
+    const dt = lastT ? Math.min(0.1, (t - lastT) / 1000) : 0.016; lastT = t;
+    if (!ctx || !running) { placeMarks(); return; }
+    drawSpec(dt);
+    if (!tbuf || tbuf.length !== A.anOut.fftSize) tbuf = new Float32Array(A.anOut.fftSize);
+    A.anOut.getFloatTimeDomainData(tbuf);
+    let s = 0; for (let i = 0; i < tbuf.length; i++) s += tbuf[i] * tbuf[i];
+    const lvl = Math.max(DBMIN, 10 * Math.log10(s / tbuf.length + 1e-12));
+    lastLvl = lvl;
+    // noise floor: drops quickly, rises slowly (time constant = memory)
+    const k = lvl < floor ? Math.min(1, dt / 0.25) : Math.min(1, dt / S.mem);
+    floor += (lvl - floor) * k;
+    const exc = Math.max(0, lvl - floor);
+    if (exc > peak) { peak = exc; hold = 3; } else if ((hold -= dt) < 0) peak = Math.max(exc, peak - 12 * dt);
+    hist.push(exc); hist.shift();
+    const hit = exc >= S.thr;
+    $("lvl").textContent = lvl.toFixed(0) + " dB"; $("flr").textContent = floor.toFixed(0) + " dB";
+    $("exc").textContent = "+" + exc.toFixed(1); $("exc").classList.toggle("hit", hit);
+    $("pk").textContent = "+" + peak.toFixed(1);
+    $("fill").style.width = pct(lvl) + "%"; $("fill").classList.toggle("hit", hit);
+    placeMarks(); drawTrace();
+    // beep: pitch follows how far over the floor we are
+    const tt = ctx.currentTime;
+    if (S.beep && hit) {
+      const f = 500 + Math.min(1, (exc - S.thr) / 24) * 2000;
+      A.osc.frequency.setTargetAtTime(f, tt, 0.02); A.beepG.gain.setTargetAtTime(S.vol / 100 * 0.5, tt, 0.015);
+    } else A.beepG.gain.setTargetAtTime(0, tt, 0.04);
+  }
+
+  syncUI();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
